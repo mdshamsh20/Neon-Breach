@@ -146,32 +146,44 @@ export class GameScene extends Phaser.Scene {
             // Collision Handling
             this.matter.world.on('collisionstart', (event) => {
                 event.pairs.forEach(pair => {
-                    const bodyA = pair.bodyA;
-                    const bodyB = pair.bodyB;
-                    const spriteA = bodyA.gameObject;
-                    const spriteB = bodyB.gameObject;
+                    try {
+                        const bodyA = pair.bodyA;
+                        const bodyB = pair.bodyB;
+                        const spriteA = bodyA?.gameObject;
+                        const spriteB = bodyB?.gameObject;
 
-                    // Check for Projectile hits Enemy
-                    if (spriteA.getData('type') === 'projectile' && spriteB.getData('type') === 'enemy') {
-                        this.handleHit(spriteA, spriteB);
-                    } else if (spriteB.getData('type') === 'projectile' && spriteA.getData('type') === 'enemy') {
-                        this.handleHit(spriteB, spriteA);
-                    }
+                        // Skip if either sprite is null or destroyed
+                        if (!spriteA || !spriteB || !spriteA.active || !spriteB.active) {
+                            return;
+                        }
 
-                    // Check for Enemy hitting Player
-                    if (spriteA.getData('type') === 'enemy' && spriteB.getData('type') === 'player') {
-                        this.playerHit(10);
-                    } else if (spriteB.getData('type') === 'enemy' && spriteA.getData('type') === 'player') {
-                        this.playerHit(10);
-                    }
+                        const typeA = spriteA.getData('type');
+                        const typeB = spriteB.getData('type');
 
-                    // Check for Enemy Projectile hitting Player
-                    if (spriteA.getData('type') === 'enemy_projectile' && spriteB.getData('type') === 'player') {
-                        this.playerHit(5);
-                        spriteA.destroy();
-                    } else if (spriteB.getData('type') === 'enemy_projectile' && spriteA.getData('type') === 'player') {
-                        this.playerHit(5);
-                        spriteB.destroy();
+                        // Check for Projectile hits Enemy
+                        if (typeA === 'projectile' && typeB === 'enemy') {
+                            this.handleHit(spriteA, spriteB);
+                        } else if (typeB === 'projectile' && typeA === 'enemy') {
+                            this.handleHit(spriteB, spriteA);
+                        }
+
+                        // Check for Enemy hitting Player
+                        if (typeA === 'enemy' && typeB === 'player') {
+                            this.playerHit(10);
+                        } else if (typeB === 'enemy' && typeA === 'player') {
+                            this.playerHit(10);
+                        }
+
+                        // Check for Enemy Projectile hitting Player
+                        if (typeA === 'enemy_projectile' && typeB === 'player') {
+                            this.playerHit(5);
+                            if (spriteA.active) spriteA.destroy();
+                        } else if (typeB === 'enemy_projectile' && typeA === 'player') {
+                            this.playerHit(5);
+                            if (spriteB.active) spriteB.destroy();
+                        }
+                    } catch (e) {
+                        // Silently ignore collision errors for destroyed objects
                     }
                 });
             });
@@ -262,26 +274,19 @@ export class GameScene extends Phaser.Scene {
 
             this.time.addEvent({ delay: spawnDelay, callback: this.spawnEnemy, callbackScope: this, loop: true });
 
-            // Optimized Particles (Shared Emitters)
+            // Simplified Particles (Minimal Configuration)
             this.playerEmitter = this.add.particles(0, 0, 'particle', {
-                speed: 50,
-                scale: { start: 0.4, end: 0 },
-                alpha: { start: 0.4, end: 0 },
-                lifespan: 300,
-                blendMode: 'ADD',
-                frequency: 50,
-                follow: playerSprite
-            });
-
-            this.projectileEmitter = this.add.particles(0, 0, 'particle', {
-                speed: 10,
-                scale: { start: 0.2, end: 0 },
+                speed: 30,
+                scale: { start: 0.3, end: 0 },
                 alpha: { start: 0.3, end: 0 },
                 lifespan: 200,
                 blendMode: 'ADD',
-                frequency: -1,
-                maxParticles: 500
+                follow: playerSprite,
+                quantity: 1
             });
+
+            // Projectile emitter disabled to prevent lag
+            // Particles will only come from player trail
 
             // Generate Map
             this.createMap();
@@ -441,18 +446,21 @@ export class GameScene extends Phaser.Scene {
         const sprite = this.eidToSprite.get(this.pid);
         if (!sprite) return world;
 
-        const moveForce = 0.05; // Air control force
-        const maxSpeed = 5;
-        const jumpForce = 5; // Upward force for jetpack
+        const moveForce = 0.012;
+        const maxSpeed = 8;
+        const jumpForce = 8;
 
         if (Input.left[this.pid]) {
-            sprite.applyForce({ x: -0.005, y: 0 });
+            sprite.applyForce({ x: -moveForce, y: 0 });
         }
         if (Input.right[this.pid]) {
-            sprite.applyForce({ x: 0.005, y: 0 });
+            sprite.applyForce({ x: moveForce, y: 0 });
         }
-        if (Input.up[this.pid]) { // Jetpack
-            sprite.setVelocityY(Math.max(sprite.body.velocity.y - 0.5, -5));
+        if (Input.up[this.pid]) { // Jetpack/Upward move
+            sprite.setVelocityY(Math.max(sprite.body.velocity.y - 0.8, -maxSpeed));
+        }
+        if (Input.down[this.pid]) { // Downward move
+            sprite.setVelocityY(Math.min(sprite.body.velocity.y + 0.8, maxSpeed));
         }
 
         // Limit h-speed (simple clamp)
@@ -471,12 +479,20 @@ export class GameScene extends Phaser.Scene {
             const level = PlayerState.weaponLevel[this.pid];
 
             let fireRate = 150; // default
-            if (level >= 2) fireRate = 100; // Faster
-            if (level >= 3) fireRate = 80; // Fastest
+            if (level >= 2) fireRate = 120; // Faster (Safe limit)
+            if (level >= 3) fireRate = 100; // Fastest (Safe limit)
 
-            if (!this.lastFired || now - this.lastFired > fireRate) {
+            // Cap the number of projectiles to prevent lag
+            const currentProjectiles = this.projectileQuery(world);
+            const maxProjectiles = 100; // Limit total projectiles
+
+            if (currentProjectiles.length < maxProjectiles && (!this.lastFired || now - this.lastFired > fireRate)) {
                 this.lastFired = now;
-                this.fireProjectile(level);
+                try {
+                    this.fireProjectile(level);
+                } catch (e) {
+                    console.error('Error firing:', e);
+                }
             }
         }
         return world;
@@ -524,7 +540,8 @@ export class GameScene extends Phaser.Scene {
             spawnBullet(10);
         }
 
-        this.cameras.main.shake(30, 0.002);
+        // Camera shake disabled to prevent freeze
+        // this.cameras.main.shake(30, 0.002);
     }
 
     projectileSystem(world) {
@@ -683,13 +700,21 @@ export class GameScene extends Phaser.Scene {
     }
 
     handleHit(projectileSprite, enemySprite) {
+        // Safety checks
+        if (!projectileSprite || !enemySprite) return;
+        if (!projectileSprite.active || !enemySprite.active) return;
+
         const pEid = projectileSprite.getData('eid');
         const eEid = enemySprite.getData('eid');
 
-        if (pEid !== undefined) {
+        if (pEid !== undefined && this.eidToSprite.has(pEid)) {
             projectileSprite.destroy();
             this.eidToSprite.delete(pEid);
-            removeEntity(this.world, pEid);
+            try {
+                removeEntity(this.world, pEid);
+            } catch (e) {
+                // Entity may already be removed
+            }
         }
 
         if (eEid !== undefined && this.eidToSprite.has(eEid)) {
@@ -697,9 +722,15 @@ export class GameScene extends Phaser.Scene {
 
             if (Health.current[eEid] <= 0) {
                 // Enemy Killed
-                enemySprite.destroy();
+                if (enemySprite.active) {
+                    enemySprite.destroy();
+                }
                 this.eidToSprite.delete(eEid);
-                removeEntity(this.world, eEid);
+                try {
+                    removeEntity(this.world, eEid);
+                } catch (e) {
+                    // Entity may already be removed
+                }
 
                 // Progression
                 PlayerState.kills[this.pid]++;
@@ -735,14 +766,15 @@ export class GameScene extends Phaser.Scene {
                     level: this.currentLevel
                 };
                 localStorage.setItem('neon-breach-save', JSON.stringify(saveData));
-            } else {
-                // Hit flash
+            } else if (enemySprite.active) {
+                // Hit flash - only if sprite is still active
                 this.tweens.add({
                     targets: enemySprite,
                     tint: 0xffffff,
                     duration: 50,
                     yoyo: true,
                     onComplete: () => {
+                        if (!enemySprite.active) return;
                         // Restore previous tint based on type
                         const type = EnemyType.type[eEid];
                         if (type === 1) enemySprite.setTint(0xffaa00);
